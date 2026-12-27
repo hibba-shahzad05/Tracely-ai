@@ -48,6 +48,10 @@ celery_app.conf.update(
     # process. Monitors stay quiet by default — they only fire when a condition crosses its
     # threshold and the dedup interval has elapsed.
     beat_schedule={
+        "tracely.check_budgets-hourly": {
+            "task": "tracely.check_budgets",
+            "schedule": crontab(minute=7),
+        },
         "tracely.evaluate_monitors-every-5-min": {
             "task": "tracely.evaluate_monitors",
             "schedule": crontab(minute="*/5"),
@@ -62,6 +66,10 @@ celery_app.conf.update(
         # picks up any run that has stopped checkpointing.
         "tracely.audit_watchdog-every-5-min": {
             "task": "tracely.audit_watchdog",
+            "schedule": crontab(minute="*/5"),
+        },
+        "tracely.audit_schedules-every-5-min": {
+            "task": "tracely.audit_schedules",
             "schedule": crontab(minute="*/5"),
         },
         # Audit sandboxes left behind by a rollout that ended without cleaning up. A no-op on a

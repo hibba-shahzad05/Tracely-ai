@@ -5,8 +5,8 @@ import { count, dateLabel, percent } from "./series";
 
 export function Workspace({ summary: s }: { summary: Trends["summary"] }) {
   const rows = [
-    { link: "/clusters", Icon: IconLayers, label: "Open issues", value: s.open_clusters, detail: count(s.resolved_clusters) + " resolved" },
-    { link: "/cases", Icon: IconShield, label: "Regression tests", value: s.cases, detail: s.mttr_hours != null ? s.mttr_hours + "h from failure to test on average" : "" },
+    { link: "/issues", Icon: IconLayers, label: "Open issues", value: s.open_clusters, detail: count(s.resolved_clusters) + " resolved" },
+    { link: "/cases", Icon: IconShield, label: "Regression tests", value: s.cases, detail: s.mttr_hours != null ? s.mttr_hours + "h to resolve on average" : "" },
   ];
   return (
     <section className="card px-5 pt-5">
@@ -40,7 +40,7 @@ export function GateSummary({ trends, dates }: { trends: Trends; dates: string[]
       </h2>
       {!runs ? (
         <div className="mt-6">
-          <h3 className="text-sm font-medium">No runs in the last {trends.days} days</h3>
+          <h3 className="text-sm font-medium">No runs in this range</h3>
           <p className="mt-1 text-[13px] text-fg-muted">Run a gate to check your regression tests and track pass rates.</p>
           <Link href="/gates" className="mt-3 inline-block text-[13px] font-medium text-signal hover:underline">Open CI gates →</Link>
         </div>

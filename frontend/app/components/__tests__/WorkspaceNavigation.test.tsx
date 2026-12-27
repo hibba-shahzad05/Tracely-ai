@@ -12,7 +12,6 @@ vi.mock("next/link", () => ({
   default: ({ onNavigate, ...props }: React.ComponentProps<"a"> & { onNavigate?: () => void }) =>
     <a {...props} onClick={(e) => { e.preventDefault(); onNavigate?.(); }} />,
 }));
-vi.mock("../OnboardingQuest", () => ({ OnboardingQuest: () => null }));
 vi.mock("../AccountMenu", () => ({ AccountMenu: () => null }));
 
 beforeEach(() => {
@@ -34,13 +33,19 @@ afterEach(() => {
 });
 
 describe("Workspace navigation", () => {
+  it("opens setup directly from the topbar without a progress request", () => {
+    render(<Topbar me={null} />);
+    expect(screen.getByRole("link", { name: "Setup" })).toHaveAttribute("href", "/setup");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("keeps primary links visible and opens the group for the current route", () => {
     const { rerender } = render(<Sidebar me={null} />);
     const advanced = screen.getByText("Advanced").closest("details");
     const settings = screen.getByText("Settings").closest("details");
     expect(advanced).not.toHaveAttribute("open");
     expect(settings).not.toHaveAttribute("open");
-    for (const name of ["Trends", "Traces", "Failure clusters", "Evaluators", "Regression cases", "CI gates"]) {
+    for (const name of ["Overview", "Trends", "Traces", "Issues", "Evaluators", "Regression cases", "CI gates"]) {
       expect(screen.getByRole("link", { name }).closest("details")).toBeNull();
     }
     path = "/audits/123/runs/456";
@@ -86,11 +91,30 @@ describe("Workspace search", () => {
     await user.keyboard("{ArrowUp}");
     expect(screen.getByRole("option", { selected: true })).toHaveTextContent("Usage & billing");
     await user.keyboard("{ArrowDown}");
-    expect(screen.getByRole("option", { selected: true })).toHaveTextContent("Trends");
+    expect(screen.getByRole("option", { selected: true })).toHaveTextContent("Overview");
     await user.keyboard("llm{Enter}");
     expect(push).toHaveBeenCalledWith("/settings/api-keys");
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["dashboard", "/overview"],
+    ["reliability", "/assurance"],
+    ["policy", "/assurance?tab=policy"],
+    ["world", "/assurance?tab=world"],
+    ["adaptive", "/assurance?tab=adaptive"],
+    ["quickstart", "/setup"],
+    ["diagnostics", "/settings/ingestion"],
+    ["versions", "/trends?view=compare&mode=versions"],
+    ["demo", "/demo"],
+  ])("finds %s by keyboard", (query, url) => {
+    render(<CommandPalette />);
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: query } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(push).toHaveBeenCalledWith(url);
   });
 
   it("resets on Escape and supports both Ctrl+K and Cmd+K", () => {

@@ -11,11 +11,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
+from datetime import datetime
 
+from tracely.domain.traces.filters import TraceFilters
 from tracely.domain.traces.metadata import parse_thread_meta
 from tracely.domain.traces.spans import system_prompt
 from tracely.infrastructure.clickhouse.client import get_async_client
 from tracely.infrastructure.clickhouse.trace_reader import _SPAN_COLS
+from tracely.infrastructure.spans import session_filters
 
 # Online-eval score filter: auto/on-demand evaluator results only (regression/gate verdict
 # rows carry an evaluation_case_id and are excluded everywhere in the UI reads).
@@ -33,19 +36,9 @@ _FAILING = (
     "AND name NOT IN {adv:Array(String)}"
 )
 
-# The conversation-level half: a CONVERSATION score is written with no trace_id (it is about the
-# thread, addressed by session_id), so `_FAILING` can never see it. A thread fails when any of its
-# turns fails OR its conversation-level verdict does — the same rule `domain.evaluation.verdict`
-# applies on the trace page. Without this the list showed a green dot (and the "failing" filter
-# hid the thread) while the trace page said FAIL.
-_FAILING_THREADS = (
-    "SELECT session_id FROM scores FINAL WHERE project_id = {p:String} "
-    f"AND {_ONLINE} AND verdict = 'FAIL' AND evaluation_level = 'CONVERSATION' "
-    "AND name NOT IN {adv:Array(String)}"
-)
-
 _SCORE_COLS = (
-    "name, evaluation_level, observation_id, value, string_value, verdict, comment, data_type"
+    "name, evaluation_level, observation_id, value, string_value, verdict, comment, data_type, "
+    "metadata['eval.revision'] AS evaluator_revision, metadata['eval.evaluator_id'] AS evaluator_id"
 )
 
 # Recordings of Tracely's own work (an evaluation, a scenario run — see `domain/introspection.py`)
@@ -190,7 +183,7 @@ async def traces_overview(project_id: str, limit: int, advisory: Sequence[str] =
     rows = [dict(zip(res.column_names, row)) for row in res.result_rows]
     ev = await client.query(
         "SELECT trace_id, maxIf(1, verdict = 'FAIL' AND name NOT IN {adv:Array(String)}) AS fail "
-        f"FROM scores FINAL WHERE project_id = {{p:String}} AND {_ONLINE} AND verdict != 'ERROR' "
+        f"FROM scores FINAL WHERE project_id = {{p:String}} AND {_ONLINE} AND verdict NOT IN ('ERROR', 'SKIP', 'NOT_RUN') "
         "GROUP BY trace_id",
         parameters={"p": project_id, "adv": list(advisory)},
     )
@@ -198,6 +191,32 @@ async def traces_overview(project_id: str, limit: int, advisory: Sequence[str] =
     for r in rows:
         r["eval"] = verdict.get(r["trace_id"])
     return rows
+
+
+async def latest_ingestion(project_id: str, agent_ids: list[str]) -> list[dict]:
+    """Keep all fields from the same last written span, including on timestamp ties."""
+    client = await get_async_client()
+    result = await client.query(
+        """
+        SELECT agent_id, latest.1 AS trace_id, latest.2 AS created_at,
+               latest.3 AS telemetry_sdk_language, latest.4 AS telemetry_sdk_name,
+               latest.5 AS telemetry_sdk_version
+        FROM (
+            SELECT agent_id,
+                   argMax(tuple(trace_id, created_at, telemetry_sdk_language,
+                                telemetry_sdk_name, telemetry_sdk_version),
+                          tuple(created_at, start_time, trace_id, span_id)) AS latest
+            FROM events FINAL
+            PREWHERE project_id = {p:String} AND internal_kind = ''
+            WHERE is_deleted = 0 AND agent_id IN {agents:Array(String)}
+              AND scope_name != 'tracely.simulation' AND is_sample = 0
+              AND trace_id != ''
+            GROUP BY agent_id
+        )
+        """,
+        parameters={"p": project_id, "agents": agent_ids},
+    )
+    return [dict(zip(result.column_names, row)) for row in result.result_rows]
 
 
 async def trace_spans(project_id: str, trace_id: str) -> list[dict]:
@@ -210,7 +229,8 @@ async def trace_spans(project_id: str, trace_id: str) -> list[dict]:
                agent_id, agent_run_id, turn_id, step_name,
                model_id, input, output, metadata, conversation_id,
                toUInt64(arraySum(mapValues(usage_details)))               AS tokens,
-               toFloat64(arraySum(mapValues(cost_details)))               AS cost
+               toFloat64(arraySum(mapValues(cost_details)))               AS cost,
+               notEmpty(cost_details) AS priced
         FROM events FINAL
         PREWHERE trace_id = {t:String}
         WHERE project_id = {p:String} AND is_deleted = 0
@@ -265,36 +285,47 @@ async def trace_scores(project_id: str, trace_id: str, thread_id: str) -> list[d
     return [dict(zip(res.column_names, row)) for row in res.result_rows]
 
 
-async def evaluator_cost(project_id: str, days: int = 30) -> dict[str, dict]:
-    """Per-evaluator LLM-judge token usage over the last `days` (from `scores.metadata`), keyed by
-    `score_name` — the cost of each judge column. Structural checks make no LLM call so they don't
-    appear. Shape: `{<score_name>: {runs, input_tokens, output_tokens, total_tokens, model}}`."""
+_Window = tuple[datetime, datetime] | None
+
+
+def _period_params(window: _Window) -> dict:
+    if not window:
+        return {}
+    return {"lo": int(window[0].timestamp() * 1000), "hi": int(window[1].timestamp() * 1000)}
+
+
+def _period(window: _Window) -> str:
+    if not window:
+        return _started_in("subtractDays(now(), {d:UInt32})")
+    return _started_in("fromUnixTimestamp64Milli({lo:Int64})", "fromUnixTimestamp64Milli({hi:Int64})")
+
+
+async def evaluator_cost(project_id: str, days: int = 30, *, window: _Window = None) -> list[dict]:
+    """LLM-judge token usage over the last `days` (from `scores.metadata`): one row per evaluator
+    AND model, because each model has its own price and a column changes model (edited, or the
+    context fallback). Oldest last use first, so an evaluator's last row is its latest model.
+    Structural checks make no LLM call so they don't appear.
+    Shape: `[{name, model, runs, input_tokens, output_tokens, total_tokens}]`."""
     client = await get_async_client()
+    scored = (
+        "created_at >= fromUnixTimestamp64Milli({lo:Int64}) AND created_at < fromUnixTimestamp64Milli({hi:Int64})"
+        if window else "created_at >= now() - toIntervalDay({d:UInt32})"
+    )
     res = await client.query(
-        "SELECT name, "
+        "SELECT name, metadata['eval.model'] AS model, "
         "countIf(mapContains(metadata, 'eval.total_tokens')) AS runs, "
         "sum(toUInt64OrZero(metadata['eval.input_tokens'])) AS input_tokens, "
         "sum(toUInt64OrZero(metadata['eval.output_tokens'])) AS output_tokens, "
-        "sum(toUInt64OrZero(metadata['eval.total_tokens'])) AS total_tokens, "
-        "anyLast(metadata['eval.model']) AS model "
+        "sum(toUInt64OrZero(metadata['eval.total_tokens'])) AS total_tokens "
         f"FROM scores FINAL WHERE project_id = {{p:String}} AND {_ONLINE} "
-        "AND created_at >= now() - toIntervalDay({d:UInt32}) "
-        "GROUP BY name HAVING runs > 0",
-        parameters={"p": project_id, "d": days},
+        f"AND {scored} "
+        "GROUP BY name, model HAVING runs > 0 ORDER BY max(created_at), model",
+        parameters={"p": project_id, "d": days, **_period_params(window)},
     )
-    return {
-        r[0]: {
-            "runs": int(r[1]),
-            "input_tokens": int(r[2]),
-            "output_tokens": int(r[3]),
-            "total_tokens": int(r[4]),
-            "model": r[5] or "",
-        }
-        for r in res.result_rows
-    }
+    return [dict(zip(res.column_names, row)) for row in res.result_rows]
 
 
-async def traces_in_window(project_id: str, days: int) -> int:
+async def traces_in_window(project_id: str, days: int, *, window: _Window = None) -> int:
     """Distinct production trace count over the last `days` — the denominator for $/1k-traces
     math on the cost view (so judge spend is normalized to traffic, not just an absolute total
     that grows with the demo seed). Production-only: env='ci' replay traces don't dilute the
@@ -303,9 +334,9 @@ async def traces_in_window(project_id: str, days: int) -> int:
     res = await client.query(
         "SELECT countDistinct(trace_id) FROM events FINAL "
         "WHERE project_id = {p:String}"
-        + _started_in("now() - toIntervalDay({d:UInt32})")
+        + (_period(window) if window else _started_in("now() - toIntervalDay({d:UInt32})"))
         + f" AND env != 'ci' AND {_REAL}",
-        parameters={"p": project_id, "d": days},
+        parameters={"p": project_id, "d": days, **_period_params(window)},
     )
     rows = res.result_rows
     return int(rows[0][0]) if rows else 0
@@ -437,7 +468,7 @@ async def evaluator_catalog(project_id: str) -> list[dict]:
         "SELECT name, anyLast(evaluation_level) AS level, count() AS total, "
         "countIf(verdict = 'FAIL') AS fails "
         f"FROM scores FINAL WHERE project_id = {{p:String}} AND {_ONLINE} "
-        "AND verdict NOT IN ('', 'ERROR') "
+        "AND verdict NOT IN ('', 'ERROR', 'SKIP', 'NOT_RUN') "
         # Same filters as the queue below, or the header lies: "1 / 50" measured against rows the
         # reviewer will never be shown is a denominator nobody can ever finish.
         f"AND is_deleted = 0 AND {_REVIEWABLE} "
@@ -470,7 +501,7 @@ async def evaluator_score_queue(
         "SELECT trace_id, observation_id, session_id, evaluation_level, verdict, value, comment, "
         "toString(created_at) AS created_at "
         f"FROM scores FINAL WHERE project_id = {{p:String}} AND {_ONLINE} "
-        "AND name = {n:String} AND verdict NOT IN ('', 'ERROR') "
+        "AND name = {n:String} AND verdict NOT IN ('', 'ERROR', 'SKIP', 'NOT_RUN') "
         # `is_deleted` matters even under FINAL: it collapses versions of a row, it does not drop
         # tombstoned ones — without this a deleted score is still served for review.
         f"AND is_deleted = 0 AND {_REVIEWABLE} "
@@ -602,6 +633,7 @@ async def sessions_overview(
     multi: bool | None = None,
     q: str = "",
     count_only: bool = False,
+    filters: TraceFilters | None = None,
 ) -> list[dict] | int:
     """Traces grouped into threads by conversation (a trace with no conversation is its own
     1-turn thread), newest-last-activity first, with per-thread rollups + parsed metadata.
@@ -659,6 +691,8 @@ async def sessions_overview(
         params["ag"] = agent_id
     filter_clause, fparams = session_filter_clauses(failing, multi, q)
     params.update(fparams)
+    extra_turn, extra_thread, extra_where = session_filters.refine(filters, params, pg=False)
+    filter_clause += extra_where
     # The text filter's per-span half — a flag, so no message is kept in the aggregation state.
     q_inner = q_outer = ""
     if "q" in fparams:
@@ -691,12 +725,14 @@ async def sessions_overview(
           min(ts_min)                           AS first_ts,
           max(ts_max)                           AS last_ts,
           argMax(trace_id, ts_max)              AS last_trace_id,
-          toUInt8(max(t_failing) = 1 OR thread IN ({_FAILING_THREADS})) AS failing,
+          max(dateDiff('millisecond', ts_min, ts_max)) AS max_latency,
+          {session_filters.GRADE} AS grade,
+          toUInt8(grade = 'FAIL') AS failing,
           max(t_internal)                       AS internal_kind,
           max(t_subject)                        AS subject_id,
           toJSONString(CAST(
             (groupArrayArray(mapKeys(t_meta)), groupArrayArray(mapValues(t_meta))),
-            'Map(String, String)'))             AS metadata{q_outer}
+            'Map(String, String)'))             AS metadata{q_outer}{extra_thread}
         FROM (
           SELECT trace_id,
             max(conversation_id)                                          AS conv,
@@ -712,7 +748,6 @@ async def sessions_overview(
             toFloat64(sum(arraySum(mapValues(cost_details))))             AS t_cost,
             min(start_time)                                               AS ts_min,
             max(coalesce(end_time, start_time))                           AS ts_max,
-            maxIf(1, trace_id IN ({_FAILING}))                            AS t_failing,
             max(internal_kind)                                            AS t_internal,
             max(subject_id)                                               AS t_subject,
             {_root("name")}                                               AS t_root_name,
@@ -720,11 +755,25 @@ async def sessions_overview(
             CAST(
               (groupArrayArray(mapKeys(mapFilter((k, v) -> startsWith(k, 'tracely.metadata.'), CAST(metadata, 'Map(String, String)')))),
                groupArrayArray(mapValues(mapFilter((k, v) -> startsWith(k, 'tracely.metadata.'), CAST(metadata, 'Map(String, String)'))))),
-              'Map(String, String)')                                      AS t_meta{q_inner}
+              'Map(String, String)')                                      AS t_meta{q_inner}{extra_turn}
           FROM events FINAL {internal_prewhere}WHERE project_id = {{p:String}} AND is_deleted = 0{time_clause}
           GROUP BY trace_id
           {agent_clause}
-        )
+        ) AS t
+        LEFT JOIN (
+            SELECT trace_id, {session_filters.RANK} AS turn_rank
+            FROM scores FINAL WHERE project_id={{p:String}} AND is_deleted=0 AND {_ONLINE}
+              AND verdict IN ('PASS','FAIL','ERROR','SKIP')
+              AND name NOT IN {{adv:Array(String)}} AND evaluation_level!='CONVERSATION'
+            GROUP BY trace_id
+        ) AS ts USING (trace_id)
+        LEFT JOIN (
+            SELECT session_id, {session_filters.RANK} AS thread_rank
+            FROM scores FINAL WHERE project_id={{p:String}} AND is_deleted=0 AND {_ONLINE}
+              AND verdict IN ('PASS','FAIL','ERROR','SKIP')
+              AND name NOT IN {{adv:Array(String)}} AND evaluation_level='CONVERSATION'
+            GROUP BY session_id
+        ) AS cs ON cs.session_id = if(t.conv != '', t.conv, t.trace_id)
         GROUP BY thread
         -- Drop 1-turn threads with no message content on either side (e.g. a lone TOOL/RETRIEVER
         -- span the output-normalizer couldn't map to text) unless an evaluator flagged it — pure
@@ -751,6 +800,7 @@ async def sessions_overview(
         root_name = d.pop("_root_name")
         d.pop("_has_content")
         d.pop("text_hit", None)
+        session_filters.clean(d)
         if d["internal_kind"]:
             d["first_input"], d["last_output"] = root_name, d["subject_id"]
         else:
@@ -1169,7 +1219,7 @@ async def stats_counts(project_id: str, advisory: Sequence[str] = ()) -> dict:
 _MS = "dateDiff('millisecond', start_time, coalesce(end_time, start_time))"
 
 
-async def ops_metrics(project_id: str, days: int) -> dict:
+async def ops_metrics(project_id: str, days: int, *, window: _Window = None) -> dict:
     """Operational roll-up over the last `days` — the latency/throughput/cost view every
     observability tool shows: end-to-end trace latency p50/p95/p99, error rate, tokens and
     spend, broken out per day, per model, and by slowest span name.
@@ -1199,13 +1249,13 @@ async def ops_metrics(project_id: str, days: int) -> dict:
                        sum(arraySum(mapValues(cost_details)))         AS cost
                 FROM events FINAL
                 WHERE project_id = {p:String} AND internal_kind = ''"""
-            + _started_in("subtractDays(now(), {d:UInt32})")
+            + _period(window)
             + """
                 GROUP BY trace_id
             )
             GROUP BY d WITH ROLLUP ORDER BY d
             """,
-            parameters={"p": project_id, "d": days},
+            parameters={"p": project_id, "d": days, **_period_params(window)},
         )
     ).result_rows
 
@@ -1232,11 +1282,11 @@ async def ops_metrics(project_id: str, days: int) -> dict:
                        arraySum(mapValues(cost_details))                                 AS cost
                 FROM events FINAL
                 WHERE project_id = {{p:String}} AND model_id != '' AND {_REAL}
-                  {_started_in("subtractDays(now(), {d:UInt32})")}
+                  {_period(window)}
             )
             GROUP BY model_id WITH ROLLUP ORDER BY calls DESC
             """,
-            parameters={"p": project_id, "d": days},
+            parameters={"p": project_id, "d": days, **_period_params(window)},
         )
     ).result_rows
 
@@ -1251,10 +1301,10 @@ async def ops_metrics(project_id: str, days: int) -> dict:
                    countIf(level = 'ERROR')      AS errors
             FROM (SELECT name, type, level, {_MS} AS ms FROM events FINAL
                   WHERE project_id = {{p:String}} AND {_REAL}
-                    {_started_in("subtractDays(now(), {d:UInt32})")})
+                    {_period(window)})
             GROUP BY name, type ORDER BY p95 DESC LIMIT 8
             """,
-            parameters={"p": project_id, "d": days},
+            parameters={"p": project_id, "d": days, **_period_params(window)},
         )
     ).result_rows
 
@@ -1352,8 +1402,58 @@ async def agent_metrics(
     return [dict(zip(res.column_names, row)) for row in res.result_rows]
 
 
+async def version_metrics(
+    project_id: str, agent_id: str, days: int, advisory: Sequence[str], candidates: Sequence[str]
+) -> list[dict]:
+    """Whole traces, with exactly one observed version belonging to the trace owner."""
+    owner_version = "agent_id = {a:String} AND agent_version_id != ''"
+    client = await get_async_client()
+    res = await client.query(
+        f"""
+        SELECT version_id, count() AS traces, countIf(graded) AS evaluated,
+               countIf(failed) AS failures, countIf(errs > 0) AS errors,
+               toUInt64(quantile(0.5)(ms)) AS p50, toUInt64(quantile(0.95)(ms)) AS p95,
+               toUInt64(sum(trace_tokens)) AS tokens, countIf(has_price) AS priced,
+               toFloat64(sumOrNullIf(trace_cost, has_price)) AS cost,
+               argMax(trace_id, (ts, trace_id)) AS latest_trace,
+               nullIf(argMaxIf(trace_id, (ts, trace_id), failed), '') AS failing_trace,
+               groupArrayIf(trace_id, trace_id IN {{candidates:Array(String)}}) AS candidates
+        FROM (
+            SELECT trace_id, {_TRACE_AGENT} AS owner_id,
+                   minIf(agent_version_id, {owner_version}) AS version_id,
+                   min(start_time) AS ts,
+                   dateDiff('millisecond', ts, max(coalesce(end_time, start_time))) AS ms,
+                   countIf(level = 'ERROR') AS errs,
+                   sum(arraySum(mapValues(usage_details))) AS trace_tokens,
+                   sum(arraySum(mapValues(cost_details))) AS trace_cost,
+                   countIf(notEmpty(cost_details)) > 0 AND
+                     countIf(arraySum(mapValues(usage_details)) > 0 AND empty(cost_details)) = 0 AS has_price
+            FROM events FINAL
+            WHERE project_id = {{p:String}} AND {_REAL} AND is_deleted = 0
+            {_started_in("subtractDays(now(), {d:UInt32})", "now()")}
+            GROUP BY trace_id
+            HAVING owner_id = {{a:String}} AND uniqExactIf(agent_version_id, {owner_version}) = 1
+        ) AS observed LEFT JOIN (
+            SELECT trace_id, toUInt8(1) AS graded, max(verdict = 'FAIL') AS failed
+            FROM scores FINAL WHERE project_id = {{p:String}} AND {_ONLINE} AND is_deleted = 0
+              AND verdict IN ('PASS', 'FAIL') AND name NOT IN {{adv:Array(String)}}
+            GROUP BY trace_id
+        ) AS grades USING (trace_id)
+        GROUP BY version_id ORDER BY max(ts) DESC, version_id
+        """,
+        parameters={
+            "p": project_id,
+            "a": agent_id,
+            "d": days,
+            "adv": list(advisory),
+            "candidates": list(candidates),
+        },
+    )
+    return [dict(zip(res.column_names, row)) for row in res.result_rows]
+
+
 async def daily_trace_failures(
-    project_id: str, days: int, advisory: Sequence[str] = ()
+    project_id: str, days: int, advisory: Sequence[str] = (), *, window: _Window = None
 ) -> list[dict]:
     """Per-day trace + failing-trace counts, each trace dated by its FIRST span (so it counts on
     one day only, and failures<=traces); a trace 'failed' if it has any online EVAL FAIL on a
@@ -1366,17 +1466,17 @@ async def daily_trace_failures(
             f"  AND {_ONLINE} AND verdict = 'FAIL' AND name NOT IN {{adv:Array(String)}})) AS failures "
             "FROM (SELECT trace_id, toDate(min(start_time)) AS d FROM events FINAL "
             "WHERE project_id = {p:String} AND internal_kind = ''"
-            + _started_in("subtractDays(now(), {d:UInt32})")
+            + _period(window)
             + " GROUP BY trace_id) "
             "GROUP BY d ORDER BY d",
-            parameters={"p": project_id, "d": days, "adv": list(advisory)},
+            parameters={"p": project_id, "d": days, **_period_params(window), "adv": list(advisory)},
         )
     ).result_rows
     return [{"date": str(d), "traces": int(t), "failures": int(f)} for d, t, f in rows]
 
 
 async def trace_failure_totals(
-    project_id: str, days: int, advisory: Sequence[str] = ()
+    project_id: str, days: int, advisory: Sequence[str] = (), *, window: _Window = None
 ) -> tuple[int, int]:
     """(traces, traces with an online EVAL FAIL on a non-advisory evaluator) over the last `days`,
     windowed exactly as `daily_trace_failures` is, so the summary matches the chart above it and
@@ -1389,8 +1489,8 @@ async def trace_failure_totals(
             f"  AND {_ONLINE} AND verdict = 'FAIL' AND name NOT IN {{adv:Array(String)}})) "
             "FROM events FINAL "
             "WHERE project_id = {p:String} AND internal_kind = ''"
-            + _started_in("subtractDays(now(), {d:UInt32})"),
-            parameters={"p": project_id, "d": days, "adv": list(advisory)},
+            + _period(window),
+            parameters={"p": project_id, "d": days, **_period_params(window), "adv": list(advisory)},
         )
     ).result_rows
     return (int(rows[0][0]), int(rows[0][1])) if rows else (0, 0)
@@ -1399,16 +1499,14 @@ async def trace_failure_totals(
 # ── ops ───────────────────────────────────────────────────────────────────────
 
 
-async def store_health() -> tuple[object, float | None]:
-    """`(newest span time, disk free %)` for the self-check. One connection: a full disk is the
-    failure mode that takes ClickHouse down entirely, and it arrives gradually enough to catch."""
+async def store_health() -> float | None:
+    """Check span reads and return disk free %, without scanning the entire store."""
     client = await get_async_client()
-    rows = (await client.query("SELECT max(start_time) FROM events FINAL WHERE is_deleted = 0")).result_rows
-    newest = rows[0][0] if rows and rows[0] else None
+    await client.query("SELECT 1 FROM events FINAL WHERE is_deleted = 0 LIMIT 0")
     disks = (
         await client.query(
             "SELECT free_space, total_space FROM system.disks ORDER BY total_space DESC LIMIT 1"
         )
     ).result_rows
     free = 100.0 * float(disks[0][0]) / float(disks[0][1]) if disks and disks[0][1] else None
-    return newest, free
+    return free

@@ -50,7 +50,7 @@ def status_context(value: str) -> str:
     return value
 ICON = {
     "PASS": "✓", "FAIL": "✗", "ERROR": "✗", "SKIP": "–",
-    "NO_COVERAGE": "⚠", "UNGRADED": "⚠", "INCOMPLETE": "⚠",
+    "NO_COVERAGE": "⚠", "UNGRADED": "⚠", "INCOMPLETE": "⚠", "INCONCLUSIVE": "⚠",
 }
 EMOJI = {
     "PASS": "✅",
@@ -60,6 +60,7 @@ EMOJI = {
     "NO_COVERAGE": "⚠️",
     "UNGRADED": "⚠️",
     "INCOMPLETE": "⚠️",
+    "INCONCLUSIVE": "⚠️",
 }
 
 
@@ -153,6 +154,15 @@ def case_reason(detail: dict) -> str:
     if d.get("error"):  # the endpoint never answered — that IS the failure
         bits.append(str(d["error"]))
     bits += [f"✗ {f}" for f in (d.get("failed_expectations") or [])]
+    bits += [f"? {f}" for f in (d.get("unchecked_expectations") or [])]
+    comparison = d.get("score_comparison") or {}
+    if comparison.get("expected"):
+        bits.append(f"{comparison['compared']}/{comparison['expected']} scores compared")
+    elif comparison:
+        bits.append("no comparable baseline")
+    for key, label in (("missing", "missing"), ("errored", "errored")):
+        if comparison.get(key):
+            bits.append(f"{label}: " + ", ".join(comparison[key]))
     bits += [f"✗ {f}" for f in (d.get("failed_scores") or [])]
     # ── replayed regression case ─────────────────────────────────────────────
     if d.get("missing_tools"):
@@ -209,6 +219,8 @@ def render_console(data: dict, sha: str) -> None:
             "Either CI emitted no trace matching a promoted case, or every conversation ran "
             "ungraded. Treated as a failure (a gate that tests nothing must not pass)."
         )
+    if data["status"] == "INCONCLUSIVE":
+        print("  ⚠ INCONCLUSIVE — required evaluation evidence is missing. Merge blocked.")
     if data["status"] == "INCOMPLETE":
         print(
             f"\n  ⚠ INCOMPLETE — {data.get('incomplete', 0)} case(s) could not be fully checked "
@@ -219,11 +231,11 @@ def render_console(data: dict, sha: str) -> None:
     print(f"\n  Result: {data['status']}\n")
 
 
-_HEAD = {"FAIL": "🔴", "ERROR": "🔴", "PASS": "🟢", "NO_COVERAGE": "🟠", "INCOMPLETE": "🟠"}
+_HEAD = {"FAIL": "🔴", "ERROR": "🔴", "PASS": "🟢", "NO_COVERAGE": "🟠", "INCOMPLETE": "🟠", "INCONCLUSIVE": "🟠"}
 
 # Worst-wins across agents. Anything that isn't PASS blocks, but the headline should name the most
 # alarming thing that happened, not the first one alphabetically.
-_RANK = ("PASS", "NO_COVERAGE", "INCOMPLETE", "FAIL", "ERROR")
+_RANK = ("PASS", "NO_COVERAGE", "INCONCLUSIVE", "INCOMPLETE", "FAIL", "ERROR")
 
 
 def worst_status(results: list[dict]) -> str:
@@ -324,7 +336,7 @@ def render_markdown(data: dict, web_url: str, sha: str, context: str = STATUS_CO
     lines.append("")
     warnings = data.get("warnings") or []
     if warnings:
-        lines.append("**⚠️ Soft warnings** (non-blocking):")
+        lines.append("**⚠️ Warnings**")
         lines += [f"- {w}" for w in warnings]
         lines.append("")
     if status == "FAIL":
@@ -332,6 +344,9 @@ def render_markdown(data: dict, web_url: str, sha: str, context: str = STATUS_CO
             "> These regression tests were promoted from **real production failures**. "
             "A FAIL means this change reintroduces — or fails to fix — a known failure."
         )
+        lines.append("")
+    if status == "INCONCLUSIVE":
+        lines.append("> **Merge blocked.** Restore missing evaluations or establish a green baseline.")
         lines.append("")
     if status == "INCOMPLETE":
         lines.append(
@@ -564,9 +579,12 @@ def post_pr_check(
     # transient "error". Exit code is already non-zero for any non-PASS (see cmd_gate/cmd_replay).
     state = {
         "PASS": "success", "FAIL": "failure", "NO_COVERAGE": "failure", "INCOMPLETE": "failure",
+        "INCONCLUSIVE": "failure",
     }.get(worst_status(results), "error")
     totals = {k: sum(r[k] for r in results) for k in ("passed", "failed", "skipped")}
     desc = f"{totals['passed']} passed · {totals['failed']} failed · {totals['skipped']} skipped"
+    if worst_status(results) == "INCONCLUSIVE":
+        desc = "INCONCLUSIVE · missing required evidence · " + desc
     if len(results) > 1:
         desc += f" · {len(results)} agents"
     # One agent links straight to its run (publicly, when we could mint a link); several link to
@@ -628,10 +646,61 @@ def _conn(args: argparse.Namespace) -> tuple[str, str, str, str]:
 
 def exit_code(status: str) -> int:
     """0 = PASS · 1 = the gate said no (FAIL, NO_COVERAGE) · 2 = no verdict was reached
-    (INCOMPLETE, ERROR, unreachable). All non-zero block the merge; the split says whose fault."""
+    (INCOMPLETE, INCONCLUSIVE, ERROR, unreachable). All non-zero block the merge; the split says whose fault."""
     if status == "PASS":
         return 0
-    return 2 if status in ("INCOMPLETE", "ERROR") else 1
+    return 2 if status in ("INCOMPLETE", "INCONCLUSIVE", "ERROR") else 1
+
+
+def cmd_readiness(args: argparse.Namespace) -> int:
+    """Explicit advisory report with its own exit code and optional PR comment."""
+    from hashlib import sha256
+    from urllib.parse import urlencode
+
+    api, key, _, agent = _conn(args)
+    repo, head, pr = gh_context()
+    ref = args.sha or head or os.getenv("GIT_REF", "")
+    if not agent or not ref or (head and ref != head):
+        print("Supply an agent and the exact candidate SHA. In Actions it must match the head commit.")
+        return 2
+    url = api.rstrip("/") + "/api/readiness?" + urlencode({"agent": agent, "ref": ref})
+    try:
+        data = _get_json(url, key)
+    except _NETWORK_ERRORS:
+        print("Could not load release readiness. Check the agent, API and workspace key.")
+        return 2
+    if not isinstance(data, dict) or data.get("ref") != ref or data.get("agent") != agent:
+        print("No matching readiness report.")
+        return 2
+    checks = data.get("checks")
+    status = data.get("status")
+    required = {"Regression gate", "Petri safety", "Failure rate", "p95 latency", "Cost per trace"}
+    if (not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks)
+            or {c.get("name") for c in checks} != required
+            or status not in ("READY", "BLOCKED", "INSUFFICIENT_EVIDENCE")
+            or (status == "READY" and any(c.get("status") != "PASS" for c in checks))):
+        print("Incomplete readiness report.")
+        return 2
+
+    marker = "<!-- tracely-readiness-" + sha256(agent.encode()).hexdigest()[:16] + " -->"
+    safe_agent = re.sub(r"[^a-zA-Z0-9_.-]", "_", agent)
+    safe_ref = re.sub(r"[^a-zA-Z0-9_.-]", "_", ref)
+    lines = [marker, f"### Tracely release readiness · {status.replace('_', ' ')}",
+             f"`{safe_agent}` · `{safe_ref}` · Petri history covers the agent across versions.", ""]
+    for check in checks:
+        action = check.get("action") or ""
+        lines.append(f"- **{check['name']}** · {check.get('status')} · {check.get('detail', '')} {action}".rstrip())
+    text = "\n".join(lines)
+    print(text)
+    write_step_summary(text)
+    if args.github:
+        token = os.getenv("GITHUB_TOKEN")
+        if not token or not repo or not pr or not head:
+            print("Cannot publish the readiness summary without a GitHub PR event and token.")
+            return 2
+        if not GitHub(token).upsert_comment(repo, pr, text, marker):
+            return 2
+    return {"READY": 0, "BLOCKED": 1}.get(status, 2)
 
 
 def cmd_gate(args: argparse.Namespace) -> int:
@@ -823,7 +892,7 @@ def cmd_simulate(args: argparse.Namespace) -> int:
     if worst_status(results) == "PASS":
         return 0
     infra = any(
-        r.get("unreachable") or r.get("status") in ("ERROR", "INCOMPLETE") for r in results
+        r.get("unreachable") or r.get("status") in ("ERROR", "INCOMPLETE", "INCONCLUSIVE") for r in results
     )
     return 2 if infra else 1
 
@@ -981,7 +1050,13 @@ def cmd_replay(args: argparse.Namespace) -> int:
             # live (or "nothing recorded") run as the recorded case.
             load_err = None if args.live else c.get("fixture_error")
             with t.fixtures(bundle, strict=not args.lenient) as rep, t.agent(agent) as span:
+                # Keep the original root name in the case identity, independently of the
+                # registry slug. An instrumented agent may have started as e.g. "agent.run".
+                if c.get("root_name") is not None:
+                    span.update_name(c["root_name"])
                 t.set_io(span, input=c["input"])
+                if c.get("artifact_digest"):
+                    span.set_attribute("tracely.replay.artifact_digest", c["artifact_digest"])
                 span.set_attribute("tracely.replay.mode", rep.mode)
                 span.set_attribute("tracely.replay.run_id", run_id)
                 span.set_attribute("tracely.replay.case_version", int(c.get("case_version") or 1))
@@ -1020,6 +1095,8 @@ def cmd_replay(args: argparse.Namespace) -> int:
                 "TRACELY_KEY": key,
                 "TRACELY_ENV": args.env,
                 "TRACELY_RUN_ID": run_id,
+                "TRACELY_REPLAY_CASE_VERSION": str(c.get("case_version") or 1),
+                "TRACELY_REPLAY_ARTIFACT_DIGEST": c.get("artifact_digest") or "",
             }
             # A failed or timed-out command is recorded as such: the gate must not let an older
             # trace with the same input stand in for the run that never finished.
@@ -1047,7 +1124,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
         data = trigger_gate(
             api, key, agent, args.env, sha or "", pr, candidates=pairings or None,
             run_id=run_id, failed=failed or None, execution_mode=execution_mode,
-            case_ids=[c["id"] for c in cases] if only else None,
+            case_ids=[c["id"] for c in cases],
         )
     except urllib.error.HTTPError as e:
         detail = _error_body(e, 300)
@@ -1120,8 +1197,22 @@ def _add_common_gate_flags(sp: argparse.ArgumentParser) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="tracely", description="Tracely CI/CD gate")
+    p = argparse.ArgumentParser(prog="tracely", description="Tracely diagnostics, export and CI gates")
     sub = p.add_subparsers(dest="command", required=True)
+
+    doctor = sub.add_parser("doctor", help="send one internal OTLP span and verify its storage")
+    doctor.add_argument("--api", help="Tracely API base URL (TRACELY_API)")
+    doctor.add_argument("--key", help="ingest key (prefer TRACELY_KEY to keep it out of shell history)")
+    doctor.add_argument("--timeout", type=float, default=15, help="check budget in seconds (default 15)")
+    doctor.set_defaults(web_url=None, agent=None)
+
+    ready = sub.add_parser("readiness", help="check release evidence for an exact commit")
+    ready.add_argument("agent", nargs="?", help="agent slug (TRACELY_AGENT)")
+    ready.add_argument("--api", help="Tracely API base (TRACELY_API)")
+    ready.add_argument("--key", help="workspace key (TRACELY_KEY)")
+    ready.add_argument("--sha", help="Git reference (default PR head SHA or GIT_REF)")
+    ready.add_argument("--github", action="store_true", help="also post the report to this pull request")
+    ready.set_defaults(web_url=None)
 
     g = sub.add_parser("gate", help="gate a PR on pre-emitted ci traces (matched by input)")
     g.add_argument("agent", nargs="?", help="agent slug (or --agent / TRACELY_AGENT)")
@@ -1183,8 +1274,8 @@ def main(argv: list[str] | None = None) -> int:
         "--max-score-drop",
         type=float,
         help="fail when any evaluator's mean score falls at least this much (0..1, e.g. 0.1) vs "
-        "the last green gate on the same scenarios — even if every conversation passed. Without "
-        "it, a drop is reported as a soft warning only.",
+        "the last green gate on the same scenarios. Missing scores or a missing baseline "
+        "block with INCONCLUSIVE. Omit this flag to establish the first baseline.",
     )
     s.add_argument(
         "--timeout",
@@ -1207,7 +1298,14 @@ def main(argv: list[str] | None = None) -> int:
     e.set_defaults(web_url=None, agent=None)
 
     args = p.parse_args(argv)
+    if args.command == "doctor":
+        from tracely_sdk.doctor import run
+
+        api, key, _, _ = _conn(args)
+        return run(api, key, args.timeout, dev_key=DEV_KEY)
     args.agent = getattr(args, "agent_opt", None) or args.agent  # allow positional or --agent
+    if args.command == "readiness":
+        return cmd_readiness(args)
     if args.command == "gate":
         return cmd_gate(args)
     if args.command == "replay":

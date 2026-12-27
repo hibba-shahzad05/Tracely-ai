@@ -1,5 +1,6 @@
 "use client";
 
+import { gradeLabels } from "../../lib/tracesView";
 import clsx from "clsx";
 import { useContext, useEffect, useState, type ReactNode } from "react";
 import type { ConvNode, EvalScore, FullTurn, SpanOut } from "../../lib/api";
@@ -119,6 +120,7 @@ export const convHref = (conv: ConvNode) => `/sessions/${encodeURIComponent(conv
 function ConvTitleCell({ conv }: { conv: ConvNode }) {
   const href = convHref(conv);
   const kind = conv.internal_kind;
+  const grade = conv.failing ? "FAIL" : conv.grade ?? "UNGRADED";
   const title = deriveTitle(conv.first_input);
   const preview = conv.first_input && lastTurnMessage(conv.first_input, "user") !== null;
   return (
@@ -131,10 +133,12 @@ function ConvTitleCell({ conv }: { conv: ConvNode }) {
           {kind}
         </span>
       ) : (
-        <span role="img" aria-label={conv.failing ? "Failing" : "No failures"} className={clsx("h-1.5 w-1.5 shrink-0 rounded-full", conv.failing ? "bg-fail" : "bg-ok/70")} />
+        <span role="img" aria-label={gradeLabels[grade]} title={gradeLabels[grade]}
+          className={clsx("h-1.5 w-1.5 shrink-0 rounded-full",
+            grade === "FAIL" ? "bg-fail" : grade === "PASS" ? "bg-ok/70" : grade === "ERROR" ? "bg-warn" : "bg-fg-muted")} />
       )}
       {preview ? (
-        <TurnMessage raw={conv.first_input} role="user" compact />
+        <TurnMessage raw={conv.first_input} role="user" compact="opening" />
       ) : (
         <a href={href} className="truncate text-sm font-medium text-fg hover:underline">{title}</a>
       )}
@@ -315,7 +319,7 @@ function EvalScorePill({ score, evaluator, busy, subject, level, step }: { score
   // Label first: with the intent in the badge, the pill beside it carries the judge's reason
   // instead of repeating the label.
   const label = score.verdict ? null : jsonResultLabel(score.string_value ?? "");
-  const val = (label ? score.comment : fmtScoreValue(score) || score.comment) || "";
+  const val = (label ? score.comment : fmtScoreValue(score) || score.comment) || (score.evaluator_revision ? "v" + score.evaluator_revision : "");
   const icon = (
     <IconBox accent={score.verdict === "FAIL" ? "fuchsia" : "cyan"}>
       <span className="text-[10px] font-bold">✓</span>
@@ -323,6 +327,10 @@ function EvalScorePill({ score, evaluator, busy, subject, level, step }: { score
   );
   const rows: Array<[string, string]> = [];
   if (score.verdict) rows.push(["Verdict", score.verdict]);
+  const priorColumn = score.evaluator_id && score.evaluator_id !== evaluator.id;
+  const priorVersion = score.evaluator_revision && evaluator.revision && Number(score.evaluator_revision) !== evaluator.revision;
+  if (score.evaluator_revision) rows.push(["Evaluator version", "v" + score.evaluator_revision
+    + (priorColumn ? " · prior column" : priorVersion ? " · current v" + evaluator.revision : "")]);
   if (score.value != null) rows.push(["Value", String(score.value)]);
   if (score.string_value) {
     rows.push([
@@ -350,7 +358,7 @@ function EvalScorePill({ score, evaluator, busy, subject, level, step }: { score
               copyText={JSON.stringify(score, null, 2)}
             >
               <div className="space-y-2 p-3 text-[12px]">
-                {evaluator.description && <p className="text-fg-faint">{evaluator.description}</p>}
+                {!priorColumn && !priorVersion && evaluator.description && <p className="text-fg-faint">{evaluator.description}</p>}
                 {rows.map(([k, v]) => (
                   <div key={k} className="flex items-start justify-between gap-4">
                     <span className="shrink-0 text-fg-muted">{k}</span>
@@ -447,6 +455,26 @@ export type RowCtx =
 
 export function renderCell(col: Col, ctx: RowCtx): ReactNode {
   if (col.evaluator) return <EvalColumnCell evaluator={col.evaluator} ctx={ctx} />;
+  if (col.fields) {
+    const fields = col.fields.filter(field => field.group === ctx.level);
+    if (!fields.length) return null;
+    if (col.key !== "activity" || ctx.level === "C") return renderCell(fields[0], ctx);
+    return (
+      <div className="flex w-0 min-w-[max(100%,min(400px,calc(100vw-7rem)))] items-center gap-2">
+        {fields.map(field => {
+          const message = field.key === "content" && ctx.level === "M";
+          const flexible = message || field.key === "name";
+          return (
+            <div key={field.key} className={flexible ? "flex min-w-0 flex-1" : "shrink-0"}>
+              {message
+                ? <TurnMessage raw={ctx.role === "user" ? ctx.turn.input : ctx.turn.output} role={ctx.role} compact="message" />
+                : renderCell(field, ctx)}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
   switch (col.key) {
     // C group
     case "conversation":
